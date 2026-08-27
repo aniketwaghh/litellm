@@ -48,9 +48,18 @@ class DeploymentHealthCache:
         Merging instead of replacing lets writers probing different deployment
         scopes (e.g. pods with different background health check allowlists)
         coexist on the one shared entry without erasing each other's results.
+        When Redis is configured we read the current entry from Redis directly
+        so the merge starts from the shared authoritative state rather than
+        this process's in-memory subset, which would otherwise erase peers'
+        writes.
         """
         try:
-            raw: Final = self.cache.get_cache(key=self.CACHE_KEY)
+            redis_cache: Final = self.cache.redis_cache
+            raw: Final = (
+                redis_cache.get_cache(key=self.CACHE_KEY)
+                if redis_cache is not None
+                else self.cache.get_cache(key=self.CACHE_KEY)
+            )
             existing: Final = raw if isinstance(raw, dict) else {}
             expiry_seconds: Final = self.staleness_threshold * 1.5
             now: Final = time.time()

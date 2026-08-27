@@ -10612,8 +10612,12 @@ class Router:
 
         Notes:
             - Mirrors `_async_filter_health_check_unhealthy_deployments`: when
-              `allowed_fails_policy` is set, cooldown is the sole routing exclusion
-              mechanism, so nothing is hidden here either.
+              `allowed_fails_policy` is set without a
+              `background_health_check_model_groups` allowlist, cooldown is the
+              sole routing exclusion mechanism, so nothing is hidden here
+              either. When an allowlist is set, groups outside it are not
+              probed and therefore never considered unhealthy for listing,
+              regardless of any leftover cache entries.
             - Team-specific public model names (`team_public_model_name`) are
               aggregated alongside `model_name`, so team aliases of fully-unhealthy
               deployments are hidden too (unlike `get_fully_blocked_model_names`,
@@ -10628,7 +10632,8 @@ class Router:
               request for it still be attempted?". A hidden model can still be
               called directly.
         """
-        if self.allowed_fails_policy is not None:
+        scoped_groups: Final = self.background_health_check_model_groups
+        if self.allowed_fails_policy is not None and scoped_groups is None:
             return set()
         unhealthy_ids: Final = await self.health_state_cache.async_get_unhealthy_deployment_ids()
         if not unhealthy_ids:
@@ -10637,11 +10642,13 @@ class Router:
         unhealthy_by_name: Final[dict[str, bool]] = {}
         for deployment in deployments:
             model_info = deployment.get("model_info") or {}
-            names = [deployment.get("model_name") or ""]
+            model_name = deployment.get("model_name") or ""
+            in_scope = scoped_groups is None or model_name in scoped_groups
+            names = [model_name]
             team_public_model_name = model_info.get("team_public_model_name")
             if team_public_model_name:
                 names.append(team_public_model_name)
-            is_unhealthy = model_info.get("id") in unhealthy_ids
+            is_unhealthy = in_scope and model_info.get("id") in unhealthy_ids
             for name in names:
                 if not name:
                     continue

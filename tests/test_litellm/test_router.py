@@ -6441,6 +6441,32 @@ async def test_async_get_fully_unhealthy_model_names_noop_with_allowed_fails_pol
 
 
 @pytest.mark.asyncio
+async def test_async_get_fully_unhealthy_model_names_ignores_groups_outside_allowlist():
+    """Groups outside `background_health_check_model_groups` aren't probed by
+    this pod, so leftover unhealthy cache entries for them (e.g. from another
+    pod's scope or a prior config) must not hide them from listings."""
+    import litellm
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "listed",
+                "litellm_params": {"model": "openai/listed"},
+                "model_info": {"id": "listed-dep"},
+            },
+            {
+                "model_name": "unlisted",
+                "litellm_params": {"model": "openai/unlisted"},
+                "model_info": {"id": "unlisted-dep"},
+            },
+        ],
+        background_health_check_model_groups=["listed"],
+    )
+    _seed_unhealthy_states(router, {"listed-dep", "unlisted-dep"})
+    assert await router.async_get_fully_unhealthy_model_names() == {"listed"}
+
+
+@pytest.mark.asyncio
 async def test_async_get_healthy_deployments_skips_blocked_deployment():
     router = _router_with_two_deployments([True, False])
     healthy, all_dep = await router._async_get_healthy_deployments(

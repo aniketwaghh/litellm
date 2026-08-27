@@ -137,3 +137,37 @@ def test_set_prunes_expired_entries(health_cache, cache):
     )
     stored = cache.get_cache(key=DeploymentHealthCache.CACHE_KEY)
     assert set(stored.keys()) == {"fresh"}
+
+
+def test_set_reads_from_redis_across_peers_with_cold_local_tiers():
+    """Two peers sharing a Redis tier must merge against Redis, not their own
+    in-memory tier, so a writer that only refreshes its own scope does not
+    erase another peer's states from the shared entry."""
+    from typing import cast
+
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.caching.redis_cache import RedisCache
+
+    shared_redis = cast(RedisCache, InMemoryCache())
+    peer_a = DeploymentHealthCache(
+        cache=DualCache(redis_cache=shared_redis), staleness_threshold=60.0
+    )
+    peer_b = DeploymentHealthCache(
+        cache=DualCache(redis_cache=shared_redis), staleness_threshold=60.0
+    )
+    now = time.time()
+
+    peer_a.set_deployment_health_states(
+        {"a-dep": {"is_healthy": False, "timestamp": now, "reason": "a_failed"}}
+    )
+    peer_b.set_deployment_health_states(
+        {"b-dep": {"is_healthy": False, "timestamp": now, "reason": "b_failed"}}
+    )
+    peer_a.set_deployment_health_states(
+        {"a-dep": {"is_healthy": False, "timestamp": now, "reason": "a_failed"}}
+    )
+
+    assert shared_redis.get_cache(key=DeploymentHealthCache.CACHE_KEY).keys() == {
+        "a-dep",
+        "b-dep",
+    }
