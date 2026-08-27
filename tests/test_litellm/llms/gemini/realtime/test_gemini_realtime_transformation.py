@@ -2020,7 +2020,9 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
 def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_transcribe_live_cost_map_entry):
     """Gemini Live sends no usageMetadata for transcribe sessions, so LiteLLM bills
     from streamed audio duration at Google's published estimate (25 audio tok/sec in,
-    175 text tok/min out): 96000 pcm16 bytes = 2s at 24kHz -> 50 in / 6 out."""
+    175 text tok/min out): 96000 pcm16 bytes = 2s at 24kHz -> 50 in / 6 out. The
+    estimate must ride the finalized transcript (``finished: True``), not an interim
+    hypothesis, so clients that read usage from the last completed event see it."""
     from typing import Final
 
     from litellm.types.llms.gemini import BidiGenerateContentServerMessage
@@ -2029,8 +2031,8 @@ def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_tr
     config: Final = GeminiRealtimeConfig()
     config.transform_realtime_request(_input_audio_append_message(96000), "gemini-3.5-transcribe-live")
 
-    transcript_frame: Final[BidiGenerateContentServerMessage] = {
-        "serverContent": {"inputTranscription": {"text": "ahoy there"}}
+    finalized_frame: Final[BidiGenerateContentServerMessage] = {
+        "serverContent": {"inputTranscription": {"text": "ahoy there", "finished": True}}
     }
     transform_input: Final[RealtimeResponseTransformInput] = {
         "session_configuration_request": None,
@@ -2043,7 +2045,7 @@ def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_tr
     }
 
     result: Final = config.transform_realtime_response(
-        json.dumps(transcript_frame),
+        json.dumps(finalized_frame),
         "gemini-3.5-transcribe-live",
         MagicMock(),
         realtime_response_transform_input=transform_input,
@@ -2066,7 +2068,7 @@ def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_tr
     assert completed[0]["usage"] == expected_usage
 
     second: Final = config.transform_realtime_response(
-        json.dumps(transcript_frame),
+        json.dumps(finalized_frame),
         "gemini-3.5-transcribe-live",
         MagicMock(),
         realtime_response_transform_input=transform_input,
@@ -2078,6 +2080,125 @@ def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_tr
     )
     assert len(second_completed) == 1
     assert "usage" not in second_completed[0]
+
+
+def test_transcribe_live_interim_hypothesis_does_not_carry_usage(patch_gemini_transcribe_live_cost_map_entry):
+    """Regression: transcribe-live streams interim hypotheses before the finalized
+    frame. Attaching usage to the first interim would leave the completed utterance
+    with no ``usage`` and bill spend against a partial hypothesis."""
+    from typing import Final
+
+    from litellm.types.llms.gemini import BidiGenerateContentServerMessage
+    from litellm.types.realtime import RealtimeInputAudioTranscriptionUsage, RealtimeResponseTransformInput
+
+    config: Final = GeminiRealtimeConfig()
+    config.transform_realtime_request(_input_audio_append_message(96000), "gemini-3.5-transcribe-live")
+
+    interim_frame: Final[BidiGenerateContentServerMessage] = {
+        "serverContent": {"inputTranscription": {"text": "ahoy"}}
+    }
+    final_frame: Final[BidiGenerateContentServerMessage] = {
+        "serverContent": {"inputTranscription": {"text": "ahoy there", "finished": True}}
+    }
+    transform_input: Final[RealtimeResponseTransformInput] = {
+        "session_configuration_request": None,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+    }
+
+    interim_events: Final = tuple(
+        event
+        for event in config.transform_realtime_response(
+            json.dumps(interim_frame),
+            "gemini-3.5-transcribe-live",
+            MagicMock(),
+            realtime_response_transform_input=transform_input,
+        )["response"]
+        if event["type"] == "conversation.item.input_audio_transcription.completed"
+    )
+    assert len(interim_events) == 1
+    assert "usage" not in interim_events[0]
+
+    final_events: Final = tuple(
+        event
+        for event in config.transform_realtime_response(
+            json.dumps(final_frame),
+            "gemini-3.5-transcribe-live",
+            MagicMock(),
+            realtime_response_transform_input=transform_input,
+        )["response"]
+        if event["type"] == "conversation.item.input_audio_transcription.completed"
+    )
+    assert len(final_events) == 1
+    expected_usage: Final[RealtimeInputAudioTranscriptionUsage] = {
+        "type": "tokens",
+        "input_tokens": 50,
+        "output_tokens": 6,
+        "total_tokens": 56,
+        "input_token_details": {"text_tokens": 0, "audio_tokens": 50},
+    }
+    assert final_events[0]["usage"] == expected_usage
+
+
+def test_transcribe_live_turn_boundary_flushes_pending_audio_usage(patch_gemini_transcribe_live_cost_map_entry):
+    """When Gemini signals a turn boundary without an accompanying ``finished``
+    transcript, LiteLLM must still bill the streamed audio."""
+    from typing import Final
+
+    from litellm.types.llms.gemini import BidiGenerateContentServerMessage
+    from litellm.types.realtime import RealtimeResponseTransformInput
+
+    config: Final = GeminiRealtimeConfig()
+    config.transform_realtime_request(_input_audio_append_message(96000), "gemini-3.5-transcribe-live")
+
+    turn_end_frame: Final[BidiGenerateContentServerMessage] = {
+        "serverContent": {"turnComplete": True}
+    }
+    transform_input: Final[RealtimeResponseTransformInput] = {
+        "session_configuration_request": None,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+    }
+
+    events: Final = config.transform_realtime_response(
+        json.dumps(turn_end_frame),
+        "gemini-3.5-transcribe-live",
+        MagicMock(),
+        realtime_response_transform_input=transform_input,
+    )["response"]
+
+    flush_events: Final = tuple(
+        event
+        for event in events
+        if event["type"] == "conversation.item.input_audio_transcription.completed"
+    )
+    assert len(flush_events) == 1
+    assert flush_events[0]["usage"]["input_tokens"] == 50
+
+
+def test_transcribe_live_finalize_session_flushes_trailing_audio(patch_gemini_transcribe_live_cost_map_entry):
+    """Trailing audio (silence or disconnect before a transcript) must be billed
+    when the session closes; otherwise Gemini bills for it and LiteLLM records $0."""
+    from typing import Final
+
+    config: Final = GeminiRealtimeConfig()
+    config.transform_realtime_request(_input_audio_append_message(96000), "gemini-3.5-transcribe-live")
+
+    trailing: Final = config.finalize_session("gemini-3.5-transcribe-live")
+    assert len(trailing) == 1
+    assert trailing[0]["type"] == "conversation.item.input_audio_transcription.completed"
+    assert trailing[0]["usage"]["input_tokens"] == 50
+
+    already_flushed: Final = config.finalize_session("gemini-3.5-transcribe-live")
+    assert already_flushed == []
 
 
 def test_non_transcription_live_model_completed_event_has_no_usage(patch_gemini_audio_cost_map_entries):

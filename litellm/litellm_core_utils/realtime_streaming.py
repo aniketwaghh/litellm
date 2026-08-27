@@ -1069,7 +1069,30 @@ class RealTimeStreaming:
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
         finally:
+            await self._emit_provider_session_finalization()
             await self.log_messages()
+
+    async def _emit_provider_session_finalization(self) -> None:
+        """Drain any last events the provider config wants to emit (e.g. audio
+        billed by duration for a transcribe session that never received a
+        finalized transcript before the backend disconnected)."""
+        if self.provider_config is None:
+            return
+        try:
+            trailing_events: Final = self.provider_config.finalize_session(self.model)
+        except Exception as e:
+            verbose_logger.exception("Error finalizing provider realtime session: %s", e)
+            return
+        for event in trailing_events:
+            if self._should_drop_event_from_client(event):
+                continue
+            event_str: Final = json.dumps(event)
+            self.store_message(event_str)
+            self._capture_transcription_usage(event)
+            try:
+                await self._send_event_to_client(event, event_str)
+            except Exception as e:
+                verbose_logger.debug("Skipped sending trailing session finalization event to client: %s", e)
 
     @staticmethod
     def _detect_beta_header(websocket: _ScopedWebSocket) -> bool:

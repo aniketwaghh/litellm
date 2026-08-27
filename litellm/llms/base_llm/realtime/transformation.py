@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from litellm.types.llms.openai import OpenAIRealtimeStreamSessionEvents
+from litellm.types.llms.openai import OpenAIRealtimeEvents, OpenAIRealtimeStreamSessionEvents
 from litellm.types.realtime import (
     RealtimeResponseTransformInput,
     RealtimeResponseTypedDict,
@@ -95,3 +95,13 @@ class BaseRealtimeConfig(ABC):
         """
         Keep this state less - leave the state management (e.g. tracking current_output_item_id, current_response_id, current_conversation_id, current_delta_chunks) to the caller.
         """
+
+    def finalize_session(self, model: str) -> list[OpenAIRealtimeEvents]:
+        """
+        Hook invoked once the backend websocket has closed. Providers that hold
+        deferred billing state (e.g. audio-duration estimates for transcribe
+        sessions that never received a per-utterance flush) return the
+        client-visible events that should be emitted before the session ends.
+        Default is no-op.
+        """
+        return []

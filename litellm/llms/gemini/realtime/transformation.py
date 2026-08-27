@@ -1191,6 +1191,31 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         }
         return usage
 
+    def _flush_input_transcription_usage_event(self, model: str) -> OpenAIRealtimeEvents | None:
+        """Emit a usage-only ``input_audio_transcription.completed`` event for
+        audio Gemini has been streamed but never returned a finalized transcript
+        for (turn boundary, session close, silence)."""
+        usage: Final = self._consume_input_transcription_usage_estimate(model)
+        if usage is None:
+            return None
+        return cast(
+            OpenAIRealtimeEvents,
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "event_id": f"event_{uuid.uuid4()}",
+                "transcript": "",
+                "item_id": f"item_{uuid.uuid4()}",
+                "content_index": 0,
+                "usage": usage,
+            },
+        )
+
+    def finalize_session(self, model: str) -> list[OpenAIRealtimeEvents]:
+        """Emit any pending usage/state right before the session closes so trailing
+        audio Gemini already billed is not dropped from LiteLLM spend."""
+        flush_event: Final = self._flush_input_transcription_usage_event(model)
+        return [flush_event] if flush_event is not None else []
+
     def transform_realtime_response(
         self,
         message: str | bytes,
@@ -1229,8 +1254,21 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
             input_tx: Final = server_content.get("inputTranscription")
+            # Gemini transcribe-live streams interim hypotheses plus a finalized
+            # frame (``finished: True``). Consuming the audio-duration estimate
+            # on the first interim would attach spend to a partial hypothesis
+            # and leave the actual completed event with no ``usage``, so hold
+            # the estimate until the finalized frame (or a turn boundary /
+            # session close, handled below).
+            _turn_boundary_signal: Final = any(
+                server_content.get(k) for k in ("turnComplete", "generationComplete", "interrupted")
+            )
             if isinstance(input_tx, dict) and input_tx.get("text"):
-                transcription_usage: Final = self._consume_input_transcription_usage_estimate(model)
+                transcription_usage: Final = (
+                    self._consume_input_transcription_usage_estimate(model)
+                    if input_tx.get("finished") or _turn_boundary_signal
+                    else None
+                )
                 returned_message.append(
                     cast(
                         OpenAIRealtimeEvents,
@@ -1244,6 +1282,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         },
                     )
                 )
+            elif _turn_boundary_signal:
+                # Turn ended without a same-frame transcript to piggyback on;
+                # emit a bare usage event so trailing audio still gets billed.
+                _turn_boundary_flush: Final = self._flush_input_transcription_usage_event(model)
+                if _turn_boundary_flush is not None:
+                    returned_message.append(_turn_boundary_flush)
 
             output_tx: Final = server_content.get("outputTranscription")
             if isinstance(output_tx, dict) and output_tx.get("text"):

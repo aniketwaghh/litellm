@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Any, Literal
 
-from typing_extensions import Required, TypedDict
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from .vertex_ai import (
     GenerationConfig,
@@ -41,9 +41,14 @@ class GeminiCreateFilesResponseObject(TypedDict):
     metadata: dict
 
 
-class BidiGenerateContentTranscription(TypedDict):
-    text: str
+class BidiGenerateContentTranscription(TypedDict, total=False):
+    text: ReadOnly[Required[str]]
     """Output only. The transcription of the audio."""
+
+    finished: ReadOnly[NotRequired[bool]]
+    """Output only. True on the finalized transcription for an utterance; interim
+    hypotheses omit or set this to False. Not sent by every Live model, so
+    callers should also treat turn-boundary signals as flush points."""
 
 
 class BidiGenerateContentServerContent(TypedDict, total=False):
