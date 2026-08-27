@@ -48,13 +48,22 @@ class DeploymentHealthCache:
         Merging instead of replacing lets writers probing different deployment
         scopes (e.g. pods with different background health check allowlists)
         coexist on the one shared entry without erasing each other's results.
-        The snapshot is read from Redis when available, since a pod-local read
-        would only ever see this writer's own previous merge.
+        The snapshot is read from Redis when available, since a pod-local
+        read would only ever see this writer's own previous merge. Because
+        RedisCache.get_cache returns None for both misses and swallowed
+        errors, we fall back to the DualCache in-memory tier when Redis
+        returns None so a transient GET failure preserves the last merged
+        snapshot (with any peer scopes) instead of wiping it.
         """
         try:
-            raw: Final = (
+            from_redis: Final = (
                 self.cache.redis_cache.get_cache(self.CACHE_KEY)
                 if self.cache.redis_cache is not None
+                else None
+            )
+            raw: Final = (
+                from_redis
+                if isinstance(from_redis, dict)
                 else self.cache.get_cache(key=self.CACHE_KEY)
             )
             existing: Final = raw if isinstance(raw, dict) else {}

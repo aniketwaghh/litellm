@@ -142,10 +142,13 @@ def test_set_prunes_expired_entries(health_cache, cache):
 class _SharedRedisFake:
     """Shared get/set key-value store standing in for the Redis layer of a DualCache."""
 
-    def __init__(self):
+    def __init__(self, simulate_get_failure: bool = False):
         self.store = {}
+        self.simulate_get_failure = simulate_get_failure
 
     def get_cache(self, key, parent_otel_span=None, **kwargs):
+        if self.simulate_get_failure:
+            return None
         return self.store.get(key)
 
     def set_cache(self, key, value, **kwargs):
@@ -168,3 +171,25 @@ def test_scoped_writers_on_shared_redis_preserve_each_other():
     )
     assert set(redis_fake.store[DeploymentHealthCache.CACHE_KEY]) == {"prod-bad", "internal-bad"}
     assert pod_a.get_unhealthy_deployment_ids() == {"prod-bad", "internal-bad"}
+
+
+def test_redis_get_failure_does_not_wipe_peer_scopes():
+    """RedisCache.get_cache returns None on swallowed errors; that must not overwrite the shared entry with only this writer's states."""
+    redis_fake = _SharedRedisFake()
+    pod_a = DeploymentHealthCache(cache=DualCache(redis_cache=redis_fake), staleness_threshold=60.0)
+    pod_b = DeploymentHealthCache(cache=DualCache(redis_cache=redis_fake), staleness_threshold=60.0)
+    pod_a.set_deployment_health_states(
+        {"prod-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "check_failed"}}
+    )
+    pod_b.set_deployment_health_states(
+        {"internal-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "timeout"}}
+    )
+    pod_a.set_deployment_health_states(
+        {"prod-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "check_failed"}}
+    )
+    assert set(redis_fake.store[DeploymentHealthCache.CACHE_KEY]) == {"prod-bad", "internal-bad"}
+    redis_fake.simulate_get_failure = True
+    pod_a.set_deployment_health_states(
+        {"prod-bad": {"is_healthy": False, "timestamp": time.time(), "reason": "check_failed"}}
+    )
+    assert set(redis_fake.store[DeploymentHealthCache.CACHE_KEY]) == {"prod-bad", "internal-bad"}
